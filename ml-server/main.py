@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 import base64
 import json
-from collections import deque
+from collections import deque, Counter
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -34,6 +34,8 @@ print(f"[✓] Model loaded: {MODEL_PATH}")
 # Sliding window: holds last 30 frames of keypoints
 # deque automatically drops oldest frame when full
 sequence_buffer = deque(maxlen=30)
+prediction_history = deque(maxlen=10)  # last 10 predictions for voting
+CONFIDENCE_THRESHOLD = 0.70
 
 CONFIDENCE_THRESHOLD = 0.85  # only return predictions above 85% confidence
 # ────────────────────────────────────────────────────────
@@ -58,37 +60,34 @@ def get_signs():
 
 @app.post("/predict", response_model=PredictionOutput)
 def predict(data: FrameInput):
-    # 1. Decode base64 frame back to image
     img_bytes = base64.b64decode(data.frame)
     img_array = np.frombuffer(img_bytes, dtype=np.uint8)
     frame = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
 
     if frame is None:
-        return PredictionOutput(
-            label="", confidence=0.0,
-            all_scores={}, ready=False
-        )
+        return PredictionOutput(label="", confidence=0.0, all_scores={}, ready=False)
 
-    # 2. Extract landmarks from this frame
     keypoints = extract_landmarks(frame)
-
-    # 3. Add to sliding window buffer
     sequence_buffer.append(keypoints)
 
-    # 4. Only predict when we have a full 30-frame window
     if len(sequence_buffer) < 30:
-        return PredictionOutput(
-            label="", confidence=0.0,
-            all_scores={}, ready=False
-        )
+        return PredictionOutput(label="", confidence=0.0, all_scores={}, ready=False)
 
-    # 5. Run LSTM prediction
-    input_sequence = np.expand_dims(list(sequence_buffer), axis=0)  # shape: (1, 30, 126)
+    input_sequence = np.expand_dims(list(sequence_buffer), axis=0)
     predictions = model.predict(input_sequence, verbose=0)[0]
 
     best_idx = int(np.argmax(predictions))
     best_confidence = float(predictions[best_idx])
     best_label = SIGNS[best_idx] if best_confidence >= CONFIDENCE_THRESHOLD else ""
+
+    # Add to voting history
+    prediction_history.append(best_label)
+
+    # Only confirm a label if it appears in 6 out of last 10 predictions
+    if best_label:
+        vote_counts = Counter(prediction_history)
+        if vote_counts[best_label] < 6:
+            best_label = ""  # not confident enough yet
 
     all_scores = {SIGNS[i]: round(float(predictions[i]), 4) for i in range(len(SIGNS))}
 
@@ -101,6 +100,6 @@ def predict(data: FrameInput):
 
 @app.post("/reset")
 def reset_buffer():
-    """Call this when starting a new session to clear the frame buffer."""
     sequence_buffer.clear()
+    prediction_history.clear()
     return {"status": "buffer cleared"}
