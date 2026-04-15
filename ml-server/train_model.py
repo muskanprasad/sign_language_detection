@@ -16,7 +16,7 @@ SIGNS = [
 DATA_DIR = "data"
 SEQUENCE_LENGTH = 30
 FEATURES = 126           # 2 hands × 21 landmarks × 3 coords
-MODEL_SAVE_PATH = "models/sign_model.h5"
+MODEL_SAVE_PATH = "models/sign_model.keras"
 # ────────────────────────────────────────────────────────
 
 def load_data():

@@ -27,7 +27,7 @@ SIGNS = [
     "bad", "more", "stop", "go", "name",
     "i love you", "fine", "eat", "drink", "where"
 ]
-MODEL_PATH = "models/sign_model.h5"
+MODEL_PATH = "models/sign_model.keras"
 model = load_model(MODEL_PATH)
 print(f"[✓] Model loaded: {MODEL_PATH}")
 
