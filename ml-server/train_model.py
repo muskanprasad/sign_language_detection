@@ -1,107 +1,120 @@
 import numpy as np
-import os
-from sklearn.model_selection import train_test_split
+import tensorflow as tf
 from tensorflow.keras.models import Sequential
-from tensorflow.keras.layers import LSTM, Dense, Dropout
-from tensorflow.keras.callbacks import TensorBoard, EarlyStopping, ModelCheckpoint
-from tensorflow.keras.utils import to_categorical
+from tensorflow.keras.layers import LSTM, Dense, Dropout, BatchNormalization
+from tensorflow.keras.optimizers import Adam
+from sklearn.preprocessing import StandardScaler
+from sklearn.model_selection import train_test_split
+from sklearn.utils import class_weight
+import pickle
+import json
 
-# ── CONFIG ──────────────────────────────────────────────
-SIGNS = [
-    "hello", "thank you", "yes", "no", "please",
-    "sorry", "help", "water", "food", "good",
-    "bad", "more", "stop", "go", "name",
-    "i love you", "fine", "eat", "drink", "where"
-]
-DATA_DIR = "data"
-SEQUENCE_LENGTH = 30
-FEATURES = 126           # 2 hands × 21 landmarks × 3 coords
-MODEL_SAVE_PATH = "models/sign_model.keras"
-# ────────────────────────────────────────────────────────
+print("[*] Loading data...")
+X = np.load('data/X.npy')
+y = np.load('data/y.npy').astype(int)
 
-def load_data():
-    X, y = [], []
-    label_map = {sign: idx for idx, sign in enumerate(SIGNS)}
+print(f"    Shape    : {X.shape}")
+print(f"    Classes  : {len(np.unique(y))}")
 
-    for sign in SIGNS:
-        sign_dir = os.path.join(DATA_DIR, sign)
-        if not os.path.exists(sign_dir):
-            print(f"[!] No data found for '{sign}', skipping")
-            continue
+num_classes = len(np.unique(y))
+y_cat = tf.keras.utils.to_categorical(y, num_classes)
 
-        for seq_file in os.listdir(sign_dir):
-            if seq_file.endswith(".npy"):
-                seq_path = os.path.join(sign_dir, seq_file)
-                sequence = np.load(seq_path)
+# Normalize
+print("[*] Normalizing...")
+scaler = StandardScaler()
+samples, frames, features = X.shape
+X_norm = scaler.fit_transform(X.reshape(-1, features)).reshape(samples, frames, features)
 
-                # Ensure consistent shape
-                if sequence.shape == (SEQUENCE_LENGTH, FEATURES):
-                    X.append(sequence)
-                    y.append(label_map[sign])
+# Train/test split
+X_train, X_test, y_train, y_test = train_test_split(
+    X_norm, y_cat, test_size=0.2, random_state=42, stratify=y
+)
 
-    X = np.array(X)
-    y = to_categorical(y, num_classes=len(SIGNS))  # one-hot encode labels
-    print(f"[✓] Loaded dataset: {X.shape[0]} sequences across {len(SIGNS)} signs")
-    return X, y
+# Class weights (handles imbalanced datasets)
+cw = class_weight.compute_class_weight('balanced', classes=np.unique(y), y=y)
+cw_dict = {i: w for i, w in enumerate(cw)}
 
-def build_model(num_classes):
-    model = Sequential([
-        # Layer 1: LSTM reads the 30-frame sequence
-        LSTM(64, return_sequences=True, input_shape=(SEQUENCE_LENGTH, FEATURES)),
-        Dropout(0.2),
+# Model
+print("[*] Building model...")
+model = Sequential([
+    LSTM(256, return_sequences=True, activation='relu',
+         input_shape=(frames, features)),
+    BatchNormalization(),
+    Dropout(0.3),
 
-        # Layer 2: LSTM refines temporal patterns
-        LSTM(128, return_sequences=True),
-        Dropout(0.2),
+    LSTM(128, return_sequences=True, activation='relu'),
+    BatchNormalization(),
+    Dropout(0.3),
 
-        # Layer 3: LSTM compresses to final representation
-        LSTM(64, return_sequences=False),
-        Dropout(0.2),
+    LSTM(64, return_sequences=False, activation='relu'),
+    Dropout(0.3),
 
-        # Dense layers for classification
-        Dense(64, activation='relu'),
-        Dense(32, activation='relu'),
-        Dense(num_classes, activation='softmax')  # one output per sign
-    ])
+    Dense(64, activation='relu'),
+    BatchNormalization(),
+    Dropout(0.2),
 
-    model.compile(
-        optimizer='adam',
-        loss='categorical_crossentropy',
-        metrics=['accuracy']
-    )
-    return model
+    Dense(num_classes, activation='softmax')
+])
 
-def train():
-    os.makedirs("models", exist_ok=True)
+model.compile(
+    optimizer=Adam(learning_rate=0.001),
+    loss='categorical_crossentropy',
+    metrics=['accuracy']
+)
+model.summary()
 
-    X, y = load_data()
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.1, random_state=42
-    )
-
-    model = build_model(num_classes=len(SIGNS))
-    model.summary()
-
-    callbacks = [
-        EarlyStopping(monitor='val_loss', patience=15, restore_best_weights=True),
-        ModelCheckpoint(MODEL_SAVE_PATH, save_best_only=True, monitor='val_accuracy')
+# Train
+print("[*] Training...")
+history = model.fit(
+    X_train, y_train,
+    validation_data=(X_test, y_test),
+    epochs=100,
+    batch_size=32,
+    class_weight=cw_dict,
+    verbose=1,
+    callbacks=[
+        tf.keras.callbacks.EarlyStopping(
+            monitor='val_accuracy',
+            patience=10,
+            restore_best_weights=True,
+            verbose=1
+        ),
+        tf.keras.callbacks.ReduceLROnPlateau(
+            monitor='val_loss',
+            factor=0.5,
+            patience=5,
+            min_lr=1e-6,
+            verbose=1
+        ),
+        tf.keras.callbacks.ModelCheckpoint(
+            'models/best_model.h5',
+            monitor='val_accuracy',
+            save_best_only=True,
+            verbose=1
+        )
     ]
+)
 
-    print("\n[*] Starting training...")
-    history = model.fit(
-        X_train, y_train,
-        validation_data=(X_test, y_test),
-        epochs=100,
-        batch_size=32,
-        callbacks=callbacks
-    )
+# Evaluate
+loss, acc = model.evaluate(X_test, y_test)
+print(f"\n[✓] Test Accuracy : {acc*100:.2f}%")
+print(f"[✓] Test Loss     : {loss:.4f}")
 
-    # Final evaluation
-    loss, accuracy = model.evaluate(X_test, y_test)
-    print(f"\n[✓] Model trained | Test accuracy: {accuracy*100:.2f}%")
-    print(f"[✓] Model saved to: {MODEL_SAVE_PATH}")
+# Save
+model.save('models/sign_language_lstm.h5')
+with open('models/scaler.pkl', 'wb') as f:
+    pickle.dump(scaler, f)
 
-    return history
+config = {
+    'num_classes': num_classes,
+    'num_frames': frames,
+    'num_features': features,
+    'test_accuracy': float(acc),
+    'test_loss': float(loss)
+}
+with open('models/config.json', 'w') as f:
+    json.dump(config, f, indent=2)
 
-if __name__ == "__main__":
-    train()
+print("[✓] Saved → models/sign_language_lstm.h5")
+print("[✓] Saved → models/scaler.pkl")
+print("[✓] Saved → models/config.json")

@@ -1,119 +1,266 @@
 import cv2
-import numpy as np
 import mediapipe as mp
-
-# New Tasks-based API (works on mediapipe 0.10.x + Python 3.13)
-from mediapipe.tasks import python as mp_python
-from mediapipe.tasks.python import vision
-from mediapipe.tasks.python.vision import HandLandmarker, HandLandmarkerOptions, RunningMode
-import urllib.request
+import numpy as np
 import os
-
-# ── Download the hand landmarker model if not present ──
-MODEL_PATH = "hand_landmarker.task"
-MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
-
-if not os.path.exists(MODEL_PATH):
-    print("[*] Downloading MediaPipe hand landmarker model (~8MB)...")
-    urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
-    print("[✓] Model downloaded")
-
-# ── Initialize landmarker ──
-base_options = mp_python.BaseOptions(model_asset_path=MODEL_PATH)
-options = HandLandmarkerOptions(
-    base_options=base_options,
-    running_mode=RunningMode.IMAGE,
-    num_hands=2,
-    min_hand_detection_confidence=0.7,
-    min_hand_presence_confidence=0.7,
-    min_tracking_confidence=0.5
-)
-landmarker = HandLandmarker.create_from_options(options)
-
-# Manual connection map (no mp.solutions needed)
-mp_hands_connections = [
-    (0,1),(1,2),(2,3),(3,4),         # thumb
-    (0,5),(5,6),(6,7),(7,8),         # index
-    (0,9),(9,10),(10,11),(11,12),    # middle
-    (0,13),(13,14),(14,15),(15,16),  # ring
-    (0,17),(17,18),(18,19),(19,20),  # pinky
-    (5,9),(9,13),(13,17)             # palm
-]
-
-
-def extract_landmarks(frame):
-    """
-    Takes a BGR OpenCV frame.
-    Returns normalised 126-dim numpy vector (2 hands x 21 points x 3 coords).
-    Missing hand filled with zeros.
-    """
-    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    h, w = frame_rgb.shape[:2]
-
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
-    result = landmarker.detect(mp_image)
-
-    keypoints = np.zeros(126)
-
-    if result.hand_landmarks:
-        for hand_idx, hand_lms in enumerate(result.hand_landmarks):
-            if hand_idx > 1:
+ 
+mp_hands = mp.solutions.hands.Hands(static_image_mode=False, max_num_hands=2)
+ 
+FIXED_FRAMES = 30
+FEATURE_SIZE = 63  # 21 landmarks * 3 (x,y,z)
+ 
+def extract_from_image(image_path):
+    """Extract landmarks from single image"""
+    img = cv2.imread(image_path)
+    if img is None:
+        return None
+    results = mp_hands.process(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+    if results.multi_hand_landmarks:
+        lm = []
+        for hand in results.multi_hand_landmarks:
+            for l in hand.landmark:
+                lm.extend([l.x, l.y, l.z])
+        # Pad to FEATURE_SIZE
+        lm = lm[:FEATURE_SIZE]
+        while len(lm) < FEATURE_SIZE:
+            lm.append(0.0)
+        return np.array(lm)
+    return None
+ 
+def extract_from_video(video_path):
+    """Extract landmarks from video file"""
+    cap = cv2.VideoCapture(video_path)
+    frames = []
+    while len(frames) < FIXED_FRAMES:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        results = mp_hands.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        if results.multi_hand_landmarks:
+            lm = []
+            for hand in results.multi_hand_landmarks:
+                for l in hand.landmark:
+                    lm.extend([l.x, l.y, l.z])
+            lm = lm[:FEATURE_SIZE]
+            while len(lm) < FEATURE_SIZE:
+                lm.append(0.0)
+            frames.append(lm)
+        else:
+            frames.append([0.0] * FEATURE_SIZE)
+    cap.release()
+    while len(frames) < FIXED_FRAMES:
+        frames.append([0.0] * FEATURE_SIZE)
+    return np.array(frames[:FIXED_FRAMES])
+ 
+def process_asl_alphabet():
+    print("[*] Processing ASL Alphabet...")
+    # Try both possible zip extraction paths
+    possible_paths = [
+        'datasets/asl_alphabet_train/asl_alphabet_train',
+        'datasets/asl_alphabet/asl_alphabet_train',
+        'datasets/asl_alphabet_train',
+    ]
+    data_dir = None
+    for p in possible_paths:
+        if os.path.exists(p):
+            data_dir = p
+            break
+    if not data_dir:
+        print("[!] ASL Alphabet folder not found. Check datasets/ path.")
+        return [], [], {}
+ 
+    all_x, all_y, label_map = [], [], {}
+    for idx, letter in enumerate(sorted(os.listdir(data_dir))):
+        letter_path = os.path.join(data_dir, letter)
+        if not os.path.isdir(letter_path):
+            continue
+        label_map[idx] = letter
+        count = 0
+        for img_file in os.listdir(letter_path):
+            if count >= 150:  # 150 images per letter
                 break
-
-            wrist = hand_lms[0]
-            landmarks = []
-            for lm in hand_lms:
-                landmarks.extend([
-                    lm.x - wrist.x,
-                    lm.y - wrist.y,
-                    lm.z - wrist.z
-                ])
-
-            start = hand_idx * 63
-            keypoints[start:start + 63] = landmarks
-
-    return keypoints
-
-
-def draw_landmarks(frame):
-    """
-    Draws skeleton on frame and returns (annotated_frame, keypoints).
-    """
-    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
-    result = landmarker.detect(mp_image)
-
-    keypoints = np.zeros(126)
-
-    if result.hand_landmarks:
-        for hand_idx, hand_lms in enumerate(result.hand_landmarks):
-            if hand_idx > 1:
+            img_path = os.path.join(letter_path, img_file)
+            lm = extract_from_image(img_path)
+            if lm is not None:
+                frames = np.tile(lm, (FIXED_FRAMES, 1))  # repeat for 30 frames
+                all_x.append(frames)
+                all_y.append(idx)
+                count += 1
+ 
+    print(f"[✓] ASL: {len(all_x)} samples, {len(label_map)} classes")
+    return np.array(all_x), np.array(all_y), label_map
+ 
+def process_wlasl():
+    print("[*] Processing WLASL...")
+    # WLASL videos are usually in datasets/WLASL/videos or similar
+    possible_paths = [
+        'datasets/wlasl/videos',
+        'datasets/WLASL/videos',
+        'datasets/WLASL',
+        'datasets/wlasl',
+    ]
+    data_dir = None
+    for p in possible_paths:
+        if os.path.exists(p):
+            data_dir = p
+            break
+    if not data_dir:
+        print("[!] WLASL folder not found. Check datasets/ path.")
+        return [], [], {}
+ 
+    all_x, all_y, label_map = [], [], {}
+    label_idx = 0
+    folder_list = [f for f in os.listdir(data_dir) if os.path.isdir(os.path.join(data_dir, f))]
+ 
+    if folder_list:
+        # Has subfolders per class
+        for folder in sorted(folder_list):
+            label_map[label_idx] = folder
+            count = 0
+            for vid in os.listdir(os.path.join(data_dir, folder)):
+                if count >= 30:
+                    break
+                vid_path = os.path.join(data_dir, folder, vid)
+                lm = extract_from_video(vid_path)
+                all_x.append(lm)
+                all_y.append(label_idx)
+                count += 1
+            label_idx += 1
+    else:
+        # Flat folder of videos
+        for vid in os.listdir(data_dir)[:300]:
+            if not vid.endswith(('.mp4', '.avi', '.mov')):
+                continue
+            vid_path = os.path.join(data_dir, vid)
+            lm = extract_from_video(vid_path)
+            all_x.append(lm)
+            all_y.append(label_idx % 20)
+            label_idx += 1
+ 
+    print(f"[✓] WLASL: {len(all_x)} samples")
+    return np.array(all_x), np.array(all_y), label_map
+ 
+def process_kaggle_hand_gesture():
+    print("[*] Processing Kaggle Hand Gesture...")
+    possible_paths = [
+        'datasets/hand_gesture',
+        'datasets/hand-gesture-recognition',
+        'datasets/roobansappani',
+    ]
+    data_dir = None
+    for p in possible_paths:
+        if os.path.exists(p):
+            data_dir = p
+            break
+    if not data_dir:
+        print("[!] Hand Gesture dataset not found. Skipping.")
+        return [], [], {}
+ 
+    all_x, all_y, label_map = [], [], {}
+    label_idx = 0
+    for folder in sorted(os.listdir(data_dir)):
+        folder_path = os.path.join(data_dir, folder)
+        if not os.path.isdir(folder_path):
+            continue
+        label_map[label_idx] = folder
+        count = 0
+        for img_file in os.listdir(folder_path):
+            if count >= 100:
                 break
+            img_path = os.path.join(folder_path, img_file)
+            lm = extract_from_image(img_path)
+            if lm is not None:
+                frames = np.tile(lm, (FIXED_FRAMES, 1))
+                all_x.append(frames)
+                all_y.append(label_idx)
+                count += 1
+        label_idx += 1
+ 
+    print(f"[✓] Hand Gesture: {len(all_x)} samples")
+    return np.array(all_x), np.array(all_y), label_map
+ 
+def process_digits():
+    print("[*] Processing Sign Language Digits...")
+    possible_paths = [
+        'datasets/digits',
+        'datasets/sign-language-digits',
+        'datasets/sign_language_digits',
+    ]
+    data_dir = None
+    for p in possible_paths:
+        if os.path.exists(p):
+            data_dir = p
+            break
+    if not data_dir:
+        print("[!] Digits dataset not found. Skipping.")
+        return [], [], {}
+ 
+    all_x, all_y, label_map = [], [], {}
+    label_idx = 0
+    for folder in sorted(os.listdir(data_dir)):
+        folder_path = os.path.join(data_dir, folder)
+        if not os.path.isdir(folder_path):
+            continue
+        label_map[label_idx] = folder
+        count = 0
+        for img_file in os.listdir(folder_path):
+            if count >= 100:
+                break
+            img_path = os.path.join(folder_path, img_file)
+            lm = extract_from_image(img_path)
+            if lm is not None:
+                frames = np.tile(lm, (FIXED_FRAMES, 1))
+                all_x.append(frames)
+                all_y.append(label_idx)
+                count += 1
+        label_idx += 1
+ 
+    print(f"[✓] Digits: {len(all_x)} samples")
+    return np.array(all_x), np.array(all_y), label_map
+ 
+def main():
+    os.makedirs('data', exist_ok=True)
+    os.makedirs('models', exist_ok=True)
+ 
+    all_x, all_y = [], []
+    all_label_maps = {}
+    offset = 0
+ 
+    x1, y1, m1 = process_asl_alphabet()
+    x2, y2, m2 = process_wlasl()
+    x3, y3, m3 = process_kaggle_hand_gesture()
+    x4, y4, m4 = process_digits()
+ 
+    for x, y, m in [(x1,y1,m1),(x2,y2,m2),(x3,y3,m3),(x4,y4,m4)]:
+        if len(x) == 0:
+            continue
+        all_x.append(x)
+        shifted_y = y + offset
+        all_y.append(shifted_y)
+        for k,v in m.items():
+            all_label_maps[int(k) + offset] = v
+        offset = int(max(shifted_y)) + 1
+ 
+    if not all_x:
+        print("[!] No data found. Check dataset paths.")
+        return
+ 
+    X = np.vstack(all_x)
+    y_final = np.hstack(all_y)
+ 
+    print(f"\n[✓] Total samples : {len(X)}")
+    print(f"[✓] Shape         : {X.shape}")
+    print(f"[✓] Total classes : {len(np.unique(y_final))}")
+ 
+    np.save('data/X.npy', X)
+    np.save('data/y.npy', y_final)
+ 
+    import json
+    with open('data/label_map.json', 'w') as f:
+        json.dump(all_label_maps, f, indent=2)
+ 
+    print("[✓] Saved → data/X.npy, data/y.npy, data/label_map.json")
+ 
+if __name__ == "__main__":
+    main()
+ 
 
-            # Draw skeleton manually using connections
-            h, w = frame.shape[:2]
-            points = [(int(lm.x * w), int(lm.y * h)) for lm in hand_lms]
-
-            # Draw connections
-            for connection in mp_hands_connections:
-                start_pt = points[connection[0]]
-                end_pt   = points[connection[1]]
-                cv2.line(frame, start_pt, end_pt, (255, 255, 255), 1)
-
-            # Draw landmark dots
-            for pt in points:
-                cv2.circle(frame, pt, 3, (0, 255, 120), -1)
-
-            # Extract keypoints
-            wrist = hand_lms[0]
-            landmarks = []
-            for lm in hand_lms:
-                landmarks.extend([
-                    lm.x - wrist.x,
-                    lm.y - wrist.y,
-                    lm.z - wrist.z
-                ])
-            start = hand_idx * 63
-            keypoints[start:start + 63] = landmarks
-
-    return frame, keypoints
